@@ -1,14 +1,31 @@
-name: _Build Device Packages (Ubuntu)
+name: _Build Device Packages (Arch)
 
-# 可复用工作流：构建 Ubuntu 侧的全部设备功能包（.deb）
-# 由 rootfs.yml 通过 workflow_call 调用。本仓库刻意不设 rootfs-lite.yml：
-# 上游是用"再复制一份 45 KB YAML"来实现测试模式，这里改为 rootfs.yml 的
-# upload_artifacts 输入项。
+# 可复用工作流：构建 Arch Linux ARM (aarch64) 侧的全部设备功能包（.pkg.tar.*）
+# 由 rootfs.yml 通过 workflow_call 调用，与 ubuntu-sheng 的 _packages.yml 一一对应。
 #
-# 作业与上游 debian-sheng 一一对应：
-#   build-kernel(custom_build) / build-fastrpc / build-libssc /
-#   build-iio-sensor-proxy / build-sheng-sensors / build-sheng-devauth /
-#   package-alsa / package-firmware / fetch-xiaomi-debs
+# 与 Ubuntu 版的关键差异：
+#   * 所有包都由 makepkg 构建，因此每个作业都要先准备一个原生 ALARM aarch64
+#     chroot（scripts/host/20-alarm-chroot.sh），再用 scripts/host/21-build-pkg.sh
+#     在 chroot 里以非 root 用户 builder 执行 makepkg。
+#   * runner 是原生 arm64（ubuntu-24.04-arm），所以 chroot 进 aarch64 的 Arch
+#     是原生的，**不需要 qemu-user-static / binfmt_misc**。
+#   * chroot 自身用 actions/cache 缓存 tar 快照（/mnt/alarm 是 root:root，
+#     actions/cache 对这类目录不友好，快照更可靠）。缓存 key 不含会滚动的
+#     ALARM tarball 地址，只含固定前缀 + 本工作流/脚本的 hash。
+#
+# 作业与上游 debian-sheng / ubuntu-sheng 的对应关系：
+#   build-kernel(custom_build) / build-kernel-prebuilt / build-fastrpc /
+#   build-libssc / build-iio-sensor-proxy / build-sheng-sensors /
+#   build-sheng-devauth / package-alsa / package-firmware / fetch-xiaomi-debs
+#
+# 为什么每个包一个作业（而不是全部塞进一个汇总作业）：
+#   * 与 ubuntu 版结构一一对应，便于对照维护
+#   * 单个包构建失败能精确定位到作业名，不会因为一个包挂掉而丢掉全部产物
+#   * 并行度高（runner 之间共享 cache，chroot 准备开销被缓存吸收）
+#   * 汇总作业在这里是**行不通**的：6 个 xiaomi-* 包与 prebuilt 内核包的 PKGBUILD
+#     都声明 source=("<pkgname>.deb")，需要各自的下载/重打包步骤提供 deb 载荷；
+#     iio-sensor-proxy 还要求先安装本仓库构建的 libssc。这些依赖只有专用作业能保证。
+#     本地一次性排查可用：sudo scripts/host/21-build-pkg.sh --all
 on:
   workflow_call:
     inputs:
@@ -42,6 +59,16 @@ on:
         required: false
         type: string
         default: 'master'
+      source_repo:
+        description: '检出哪个仓库的 scripts/ 与 packages/（本工作流被其它仓库 workflow_call 复用时必须显式指定，否则会检出调用方仓库）'
+        required: false
+        type: string
+        default: 'wjjsn/ubuntu-sheng'
+      kernel_release:
+        description: '预编译内核取自哪个 release tag（留空 = 最新 release，不推荐）'
+        required: false
+        type: string
+        default: ''
     outputs:
       kernel_version:
         description: 'custom_build 时的内核版本'
@@ -52,6 +79,11 @@ permissions:
   packages: read
 
 jobs:
+  # ---------------------------------------------------------------------------
+  # 1) 内核（自定义编译）
+  #    stage-kernel.sh 编译并铺出 linux-xiaomi-sheng/custom 需要的 stage/ 树，
+  #    再由 21-build-pkg.sh 把 stage/ 打成 pacman 包
+  # ---------------------------------------------------------------------------
   build-kernel:
     name: Build Kernel (custom_build)
     runs-on: ubuntu-24.04-arm
@@ -64,14 +96,18 @@ jobs:
         run: echo "✓ kernel_source=prebuilt，跳过内核编译"
 
       - uses: actions/checkout@v7
+
+        with:
+
+          repository: ${{ inputs.source_repo }}
         if: inputs.kernel_source == 'custom_build'
 
-      - name: Install Build Tools
+      - name: Install Host Tools
         if: inputs.kernel_source == 'custom_build'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq build-essential flex bison libssl-dev libelf-dev \
-            bc ccache clang llvm lld kmod
+            bc ccache clang llvm lld kmod git curl zstd xz-utils
           ccache --set-config=max_size=10G || true
 
       - name: Restore ccache
@@ -79,10 +115,10 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.ccache
-          key: ccache-kernel-ubuntu-${{ inputs.kernel_branch }}-${{ inputs.kernel_config }}-${{ hashFiles(inputs.kernel_config) }}
+          key: ccache-kernel-arch-${{ inputs.kernel_branch }}-${{ inputs.kernel_config }}-${{ hashFiles(inputs.kernel_config) }}
           restore-keys: |
-            ccache-kernel-ubuntu-${{ inputs.kernel_branch }}-${{ inputs.kernel_config }}-
-            ccache-kernel-ubuntu-
+            ccache-kernel-arch-${{ inputs.kernel_branch }}-${{ inputs.kernel_config }}-
+            ccache-kernel-arch-
 
       - name: Build Kernel
         id: build
@@ -92,15 +128,52 @@ jobs:
           KERNEL_BRANCH: ${{ inputs.kernel_branch }}
           KERNEL_CONFIG: ${{ inputs.kernel_config }}
         run: |
-          chmod +x scripts/packages/build-kernel.sh
-          ./scripts/packages/build-kernel.sh
+          set -euo pipefail
+          git clone --depth 1 --branch "$KERNEL_BRANCH" "$KERNEL_REPO" linux-src
+          chmod +x scripts/stage-kernel.sh
+          bash scripts/stage-kernel.sh linux-src "$KERNEL_CONFIG" \
+            packages/linux-xiaomi-sheng/custom/stage
+
+      - name: Restore ALARM Build Chroot
+        if: inputs.kernel_source == 'custom_build'
+        id: alarmcache
+        uses: actions/cache@v6
+        with:
+          path: .chroot-cache/chroot.tar.zst
+          key: chroot-v3-alarm-${{ runner.arch }}-${{ hashFiles('scripts/host/20-alarm-chroot.sh', 'scripts/common/distro-env.sh', 'scripts/host/alarm-lib.sh') }}
+
+      - name: Prepare ALARM Chroot
+        if: inputs.kernel_source == 'custom_build'
+        env:
+          ALARM_CHROOT_TAR: .chroot-cache/chroot.tar.zst
+        run: |
+          chmod +x scripts/host/20-alarm-chroot.sh
+          sudo env ALARM_CHROOT_TAR="$ALARM_CHROOT_TAR" bash scripts/host/20-alarm-chroot.sh
+
+      - name: Package Kernel (makepkg)
+        if: inputs.kernel_source == 'custom_build'
+        run: |
+          chmod +x scripts/host/21-build-pkg.sh
+          sudo env bash scripts/host/21-build-pkg.sh linux-xiaomi-sheng/custom
+          # 报告内核版本（_packages.yml 的 kernel_version 输出）：文件名为
+          # linux-xiaomi-sheng-<kver>-<pkgrel>-aarch64.pkg.tar.*
+          kpkg="$(basename "$(ls -1 pkgs/linux-xiaomi-sheng-*.pkg.tar.* | head -n1)")"
+          kpkg="${kpkg#linux-xiaomi-sheng-}"
+          kver="${kpkg%%-*}"
+          echo "内核版本: $kver"
+          echo "kernel_version=$kver" >> "$GITHUB_OUTPUT"
+
+      - name: Save ALARM Build Chroot
+        if: inputs.kernel_source == 'custom_build' && steps.alarmcache.outputs.cache-hit != 'true'
+        run: |
+          sudo env ALARM_CHROOT_PACK=.chroot-cache/chroot.tar.zst bash scripts/host/20-alarm-chroot.sh
 
       - name: Upload Kernel Package
         if: inputs.kernel_source == 'custom_build'
         uses: actions/upload-artifact@v7
         with:
-          name: kernel-custom-deb
-          path: linux-xiaomi-sheng.deb
+          name: kernel-custom-pkg
+          path: pkgs/*.pkg.tar.*
           retention-days: 3
           if-no-files-found: error
 
@@ -109,55 +182,233 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: kernel-custom-image
-          path: Image.gz-dtb_sheng
+          path: packages/linux-xiaomi-sheng/custom/stage/boot/Image.gz-dtb_sheng
           retention-days: 3
           if-no-files-found: error
 
+  # ---------------------------------------------------------------------------
+  # 2) 内核（prebuilt）：取 ianchb/sm8550-mainline release 里的 linux-xiaomi-sheng deb，
+  #    用 deb2pkg.sh 原生化重打包为 pacman 包（不下载 boot.img，boot.img 由 rootfs.yml 处理）
+  # ---------------------------------------------------------------------------
+  build-kernel-prebuilt:
+    name: Package Kernel (prebuilt)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - name: Skip (Custom Kernel)
+        if: inputs.kernel_source == 'custom_build'
+        run: echo "✓ kernel_source=custom_build，跳过 prebuilt 内核重打包"
+
+      - uses: actions/checkout@v7
+
+        with:
+
+          repository: ${{ inputs.source_repo }}
+        if: inputs.kernel_source != 'custom_build'
+
+      - name: Install Host Tools
+        if: inputs.kernel_source != 'custom_build'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq curl git gh zstd xz-utils
+
+      - name: Download Prebuilt Kernel
+        if: inputs.kernel_source != 'custom_build'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KERNEL_RELEASE: ${{ inputs.kernel_release }}
+        run: |
+          set -euo pipefail
+          repo="${KERNEL_RELEASES_REPO:-ianchb/sm8550-mainline}"
+          # ⚠️ 这里**不能**图省事直接取「最新 release」。上游同时存在
+          #      tag `7.2.6`      （09-16 构建，内核 7.2.6-sm8550-00102-gef2f794ee6f0，#241）
+          #      tag `7.2.6-mac`  （09-17 构建，内核 7.2.6-sm8550-00103-g42f3b40c702a）
+          #    而 boot.img 是按钉住的 kernel_release 取的。一旦内核 deb 取到「最新 release」，
+          #    就会出现「rootfs 模块 00103 / boot.img 内核 00102」的版本错配 ——
+          #    vermagic 不匹配 + /usr/lib/modules/<uname -r> 目录名对不上 → 内核不加载模块 → 设备黑屏（实跑踩过）。
+          tag="${KERNEL_RELEASE:-}"
+          if [[ -z "$tag" ]]; then
+            tag="$(gh release list --repo "$repo" --limit 1 --json tagName -q '.[0].tagName')"
+            echo "::warning::未指定 kernel_release，回退到最新 release: $tag（可能与 boot.img 版本错配！）"
+          else
+            echo "使用钉住的 kernel_release tag: $tag"
+          fi
+          [ -n "$tag" ] || { echo "::error::无法获取 $repo 的 release tag"; exit 1; }
+          mkdir -p kernel-deb
+          gh release download "$tag" --repo "$repo" --pattern 'linux-xiaomi-sheng*.deb' \
+            --clobber --dir kernel-deb
+          # PKGBUILD 期望的文件名是 linux-xiaomi-sheng.deb（上游 release 资产可能带版本号）
+          src="$(ls -1 kernel-deb/linux-xiaomi-sheng*.deb | head -n1)"
+          cp -f "$src" packages/linux-xiaomi-sheng/prebuilt/linux-xiaomi-sheng.deb
+          ls -lh packages/linux-xiaomi-sheng/prebuilt/
+
+      - name: Restore ALARM Build Chroot
+        if: inputs.kernel_source != 'custom_build'
+        id: alarmcache
+        uses: actions/cache@v6
+        with:
+          path: .chroot-cache/chroot.tar.zst
+          key: chroot-v3-alarm-${{ runner.arch }}-${{ hashFiles('scripts/host/20-alarm-chroot.sh', 'scripts/common/distro-env.sh', 'scripts/host/alarm-lib.sh') }}
+
+      - name: Prepare ALARM Chroot
+        if: inputs.kernel_source != 'custom_build'
+        env:
+          ALARM_CHROOT_TAR: .chroot-cache/chroot.tar.zst
+        run: |
+          chmod +x scripts/host/20-alarm-chroot.sh
+          sudo env ALARM_CHROOT_TAR="$ALARM_CHROOT_TAR" bash scripts/host/20-alarm-chroot.sh
+
+      - name: Package Kernel (makepkg)
+        if: inputs.kernel_source != 'custom_build'
+        run: |
+          chmod +x scripts/host/21-build-pkg.sh
+          sudo env bash scripts/host/21-build-pkg.sh linux-xiaomi-sheng/prebuilt
+
+      - name: Save ALARM Build Chroot
+        if: inputs.kernel_source != 'custom_build' && steps.alarmcache.outputs.cache-hit != 'true'
+        run: |
+          sudo env ALARM_CHROOT_PACK=.chroot-cache/chroot.tar.zst bash scripts/host/20-alarm-chroot.sh
+
+      - name: Upload Kernel Package
+        if: inputs.kernel_source != 'custom_build'
+        uses: actions/upload-artifact@v7
+        with:
+          name: kernel-prebuilt-pkg
+          path: pkgs/linux-xiaomi-sheng-*.pkg.tar.*
+          retention-days: 3
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # 3) fastrpc（autotools 源码编译，patch 与 unit 来自本仓库 patches/）
+  # ---------------------------------------------------------------------------
   build-fastrpc:
     name: Build fastrpc
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
-      - name: Install Build Tools
+        with:
+          repository: ${{ inputs.source_repo }}
+      - name: Install Host Tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq build-essential autoconf automake libtool pkg-config \
-            git wget unzip dpkg-dev libyaml-dev linux-libc-dev
-      - name: Build
+          sudo apt-get install -y -qq curl git zstd xz-utils
+      - name: Restore ALARM Build Chroot
+        id: alarmcache
+        uses: actions/cache@v6
+        with:
+          path: .chroot-cache/chroot.tar.zst
+          key: chroot-v3-alarm-${{ runner.arch }}-${{ hashFiles('scripts/host/20-alarm-chroot.sh', 'scripts/common/distro-env.sh', 'scripts/host/alarm-lib.sh') }}
+      - name: Prepare ALARM Chroot
+        env:
+          ALARM_CHROOT_TAR: .chroot-cache/chroot.tar.zst
         run: |
-          chmod +x scripts/packages/build-fastrpc.sh
-          ./scripts/packages/build-fastrpc.sh
+          chmod +x scripts/host/20-alarm-chroot.sh
+          sudo env ALARM_CHROOT_TAR="$ALARM_CHROOT_TAR" bash scripts/host/20-alarm-chroot.sh
+      - name: Build (makepkg)
+        run: |
+          chmod +x scripts/host/21-build-pkg.sh
+          sudo env bash scripts/host/21-build-pkg.sh fastrpc
+      - name: Save ALARM Build Chroot
+        if: steps.alarmcache.outputs.cache-hit != 'true'
+        run: sudo env ALARM_CHROOT_PACK=.chroot-cache/chroot.tar.zst bash scripts/host/20-alarm-chroot.sh
       - uses: actions/upload-artifact@v7
         with:
-          name: fastrpc-deb
-          path: fastrpc_*.deb
+          name: fastrpc-pkg
+          path: pkgs/*.pkg.tar.*
           retention-days: 3
           if-no-files-found: error
 
+  # ---------------------------------------------------------------------------
+  # fastfetch（系统信息工具）：SteamOS/Frame 底包仓库只有 x86_64，aarch64 上装不了，
+  #   所以用自己的 pacman 链路从上游 git 源码打一个包随镜像分发。
+  #   版本不写死（PKGBUILD 的 pkgver() 从 git tag 推导）；编译失败不拖垮出图。
+  # ---------------------------------------------------------------------------
+  build-fastfetch:
+    name: Build fastfetch
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ inputs.source_repo }}
+      - name: Install Host Tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq curl git zstd xz-utils
+      - name: Restore ALARM Build Chroot
+        id: alarmcache
+        uses: actions/cache@v6
+        with:
+          path: .chroot-cache/chroot.tar.zst
+          key: chroot-v3-alarm-${{ runner.arch }}-${{ hashFiles('scripts/host/20-alarm-chroot.sh', 'scripts/common/distro-env.sh', 'scripts/host/alarm-lib.sh') }}
+      - name: Prepare ALARM Chroot
+        env:
+          ALARM_CHROOT_TAR: .chroot-cache/chroot.tar.zst
+        run: |
+          chmod +x scripts/host/20-alarm-chroot.sh
+          sudo env ALARM_CHROOT_TAR="$ALARM_CHROOT_TAR" bash scripts/host/20-alarm-chroot.sh
+      - name: Build (makepkg)
+        run: |
+          chmod +x scripts/host/21-build-pkg.sh
+          sudo env bash scripts/host/21-build-pkg.sh fastfetch
+      - name: Save ALARM Build Chroot
+        if: steps.alarmcache.outputs.cache-hit != 'true'
+        run: sudo env ALARM_CHROOT_PACK=.chroot-cache/chroot.tar.zst bash scripts/host/20-alarm-chroot.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: fastfetch-pkg
+          path: pkgs/*.pkg.tar.*
+          retention-days: 3
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # 4) libssc（带 QRTR 等待补丁；ALARM extra 里也有 libssc，但版本为 0.4.4，
+  #    我们的包名同为 libssc，rootfs 安装时会先移除仓库版本再装本地包）
+  # ---------------------------------------------------------------------------
   build-libssc:
     name: Build libssc
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
-      - name: Install Build Tools
+        with:
+          repository: ${{ inputs.source_repo }}
+      - name: Install Host Tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq build-essential ninja-build git pkg-config python3-pip \
-            libglib2.0-dev libprotobuf-c-dev libqmi-glib-dev libmbim-glib-dev \
-            linux-libc-dev protobuf-compiler protobuf-c-compiler patch
-      - name: Build
+          sudo apt-get install -y -qq curl git zstd xz-utils
+      - name: Restore ALARM Build Chroot
+        id: alarmcache
+        uses: actions/cache@v6
+        with:
+          path: .chroot-cache/chroot.tar.zst
+          key: chroot-v3-alarm-${{ runner.arch }}-${{ hashFiles('scripts/host/20-alarm-chroot.sh', 'scripts/common/distro-env.sh', 'scripts/host/alarm-lib.sh') }}
+      - name: Prepare ALARM Chroot
+        env:
+          ALARM_CHROOT_TAR: .chroot-cache/chroot.tar.zst
         run: |
-          chmod +x scripts/packages/build-libssc.sh
-          ./scripts/packages/build-libssc.sh
+          chmod +x scripts/host/20-alarm-chroot.sh
+          sudo env ALARM_CHROOT_TAR="$ALARM_CHROOT_TAR" bash scripts/host/20-alarm-chroot.sh
+      - name: Build (makepkg)
+        run: |
+          chmod +x scripts/host/21-build-pkg.sh
+          sudo env bash scripts/host/21-build-pkg.sh libssc
+      - name: Save ALARM Build Chroot
+        if: steps.alarmcache.outputs.cache-hit != 'true'
+        run: sudo env ALARM_CHROOT_PACK=.chroot-cache/chroot.tar.zst bash scripts/host/20-alarm-chroot.sh
       - uses: actions/upload-artifact@v7
         with:
-          name: libssc-deb
-          path: libssc_*.deb
+          name: libssc-pkg
+          path: pkgs/libssc-*.pkg.tar.*
           retention-days: 3
           if-no-files-found: error
 
+  # ---------------------------------------------------------------------------
+  # 5) iio-sensor-proxy-sheng（-Dssc-support=enabled，编译期需要本仓库的 libssc）
+  #    needs: build-libssc，并把 libssc 包预装进构建 chroot
+  # ---------------------------------------------------------------------------
   build-iio-sensor-proxy:
     name: Build iio-sensor-proxy (SSC)
     runs-on: ubuntu-24.04-arm
@@ -165,129 +416,383 @@ jobs:
     needs: [build-libssc]
     steps:
       - uses: actions/checkout@v7
-      - name: Install Build Tools
+        with:
+          repository: ${{ inputs.source_repo }}
+      - name: Install Host Tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq build-essential ninja-build git pkg-config python3-pip wget \
-            libglib2.0-dev libgudev-1.0-dev libpolkit-gobject-1-dev libsystemd-dev libdbus-1-dev \
-            systemd libqmi-glib-dev libmbim-glib-dev linux-libc-dev \
-            protobuf-compiler protobuf-c-compiler
+          sudo apt-get install -y -qq curl git zstd xz-utils
       - uses: actions/download-artifact@v8
         with:
-          name: libssc-deb
-      - name: Build
+          name: libssc-pkg
+          path: deps
+      - name: Restore ALARM Build Chroot
+        id: alarmcache
+        uses: actions/cache@v6
+        with:
+          path: .chroot-cache/chroot.tar.zst
+          key: chroot-v3-alarm-${{ runner.arch }}-${{ hashFiles('scripts/host/20-alarm-chroot.sh', 'scripts/common/distro-env.sh', 'scripts/host/alarm-lib.sh') }}
+      - name: Prepare ALARM Chroot
+        env:
+          ALARM_CHROOT_TAR: .chroot-cache/chroot.tar.zst
         run: |
-          chmod +x scripts/packages/build-iio-sensor-proxy.sh
-          ./scripts/packages/build-iio-sensor-proxy.sh
+          chmod +x scripts/host/20-alarm-chroot.sh
+          sudo env ALARM_CHROOT_TAR="$ALARM_CHROOT_TAR" bash scripts/host/20-alarm-chroot.sh
+      - name: Build (makepkg, 预装 libssc)
+        run: |
+          chmod +x scripts/host/21-build-pkg.sh
+          # PKG_PREINSTALL 用真实文件路径（上游版本变化时按 glob 取第一个）
+          PRE="$(ls -1 deps/libssc-*.pkg.tar.* | head -n1)"
+          sudo env PKG_PREINSTALL="$PRE" bash scripts/host/21-build-pkg.sh iio-sensor-proxy
+      - name: Save ALARM Build Chroot
+        if: steps.alarmcache.outputs.cache-hit != 'true'
+        run: sudo env ALARM_CHROOT_PACK=.chroot-cache/chroot.tar.zst bash scripts/host/20-alarm-chroot.sh
       - uses: actions/upload-artifact@v7
         with:
-          name: iio-sensor-proxy-deb
-          path: iio-sensor-proxy_*.deb
+          name: iio-sensor-proxy-pkg
+          path: pkgs/iio-sensor-proxy-sheng-*.pkg.tar.*
           retention-days: 3
           if-no-files-found: error
 
+  # ---------------------------------------------------------------------------
+  # 6) sheng-sensors（纯数据包，含 pacman .INSTALL）
+  # ---------------------------------------------------------------------------
   build-sheng-sensors:
     name: Package sheng-sensors
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
-      - name: Install Build Tools
+        with:
+          repository: ${{ inputs.source_repo }}
+      - name: Install Host Tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq dpkg-dev
-      - name: Package
+          sudo apt-get install -y -qq curl git zstd xz-utils
+      - name: Restore ALARM Build Chroot
+        id: alarmcache
+        uses: actions/cache@v6
+        with:
+          path: .chroot-cache/chroot.tar.zst
+          key: chroot-v3-alarm-${{ runner.arch }}-${{ hashFiles('scripts/host/20-alarm-chroot.sh', 'scripts/common/distro-env.sh', 'scripts/host/alarm-lib.sh') }}
+      - name: Prepare ALARM Chroot
+        env:
+          ALARM_CHROOT_TAR: .chroot-cache/chroot.tar.zst
         run: |
-          chmod +x scripts/packages/build-sheng-sensors.sh
-          ./scripts/packages/build-sheng-sensors.sh
+          chmod +x scripts/host/20-alarm-chroot.sh
+          sudo env ALARM_CHROOT_TAR="$ALARM_CHROOT_TAR" bash scripts/host/20-alarm-chroot.sh
+      - name: Package (makepkg)
+        run: |
+          chmod +x scripts/host/21-build-pkg.sh
+          sudo env bash scripts/host/21-build-pkg.sh sheng-sensors
+      - name: Save ALARM Build Chroot
+        if: steps.alarmcache.outputs.cache-hit != 'true'
+        run: sudo env ALARM_CHROOT_PACK=.chroot-cache/chroot.tar.zst bash scripts/host/20-alarm-chroot.sh
       - uses: actions/upload-artifact@v7
         with:
-          name: sheng-sensors-deb
-          path: sheng-sensors_*.deb
+          name: sheng-sensors-pkg
+          path: pkgs/sheng-sensors-*.pkg.tar.*
           retention-days: 3
           if-no-files-found: error
 
+  # ---------------------------------------------------------------------------
+  # 7) sheng-devauth（源码来自 ianchb/sheng_devauth，可由 SHENG_DEVAUTH_REPO 覆盖）
+  # ---------------------------------------------------------------------------
   build-sheng-devauth:
     name: Build sheng-devauth
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
-      - name: Install Build Tools
+        with:
+          repository: ${{ inputs.source_repo }}
+      - name: Install Host Tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq build-essential dpkg-dev git
-      - name: Build
+          sudo apt-get install -y -qq curl git zstd xz-utils
+      - name: Restore ALARM Build Chroot
+        id: alarmcache
+        uses: actions/cache@v6
+        with:
+          path: .chroot-cache/chroot.tar.zst
+          key: chroot-v3-alarm-${{ runner.arch }}-${{ hashFiles('scripts/host/20-alarm-chroot.sh', 'scripts/common/distro-env.sh', 'scripts/host/alarm-lib.sh') }}
+      - name: Prepare ALARM Chroot
+        env:
+          ALARM_CHROOT_TAR: .chroot-cache/chroot.tar.zst
         run: |
-          chmod +x scripts/packages/build-sheng-devauth.sh
-          ./scripts/packages/build-sheng-devauth.sh
+          chmod +x scripts/host/20-alarm-chroot.sh
+          sudo env ALARM_CHROOT_TAR="$ALARM_CHROOT_TAR" bash scripts/host/20-alarm-chroot.sh
+      - name: Build (makepkg)
+        env:
+          SHENG_DEVAUTH_REPO: https://github.com/ianchb/sheng_devauth
+        run: |
+          chmod +x scripts/host/21-build-pkg.sh
+          sudo env MAKEPKG_ENV="SHENG_DEVAUTH_REPO=$SHENG_DEVAUTH_REPO" \
+            bash scripts/host/21-build-pkg.sh sheng-devauth
+      - name: Save ALARM Build Chroot
+        if: steps.alarmcache.outputs.cache-hit != 'true'
+        run: sudo env ALARM_CHROOT_PACK=.chroot-cache/chroot.tar.zst bash scripts/host/20-alarm-chroot.sh
       - uses: actions/upload-artifact@v7
         with:
-          name: sheng-devauth-deb
-          path: sheng-devauth.deb
+          name: sheng-devauth-pkg
+          path: pkgs/sheng-devauth-*.pkg.tar.*
           retention-days: 3
           if-no-files-found: error
 
+  # ---------------------------------------------------------------------------
+  # 8) alsa-xiaomi-sheng（UCM2 配置，纯 payload）
+  # ---------------------------------------------------------------------------
   package-alsa:
     name: Package alsa-xiaomi-sheng
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
-      - name: Install Build Tools
+        with:
+          repository: ${{ inputs.source_repo }}
+      - name: Install Host Tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq dpkg-dev
-      - name: Package
+          sudo apt-get install -y -qq curl git zstd xz-utils
+      - name: Restore ALARM Build Chroot
+        id: alarmcache
+        uses: actions/cache@v6
+        with:
+          path: .chroot-cache/chroot.tar.zst
+          key: chroot-v3-alarm-${{ runner.arch }}-${{ hashFiles('scripts/host/20-alarm-chroot.sh', 'scripts/common/distro-env.sh', 'scripts/host/alarm-lib.sh') }}
+      - name: Prepare ALARM Chroot
+        env:
+          ALARM_CHROOT_TAR: .chroot-cache/chroot.tar.zst
         run: |
-          chmod +x scripts/packages/build-alsa.sh
-          ./scripts/packages/build-alsa.sh
+          chmod +x scripts/host/20-alarm-chroot.sh
+          sudo env ALARM_CHROOT_TAR="$ALARM_CHROOT_TAR" bash scripts/host/20-alarm-chroot.sh
+      - name: Package (makepkg)
+        run: |
+          chmod +x scripts/host/21-build-pkg.sh
+          sudo env bash scripts/host/21-build-pkg.sh alsa-xiaomi-sheng
+      - name: Save ALARM Build Chroot
+        if: steps.alarmcache.outputs.cache-hit != 'true'
+        run: sudo env ALARM_CHROOT_PACK=.chroot-cache/chroot.tar.zst bash scripts/host/20-alarm-chroot.sh
       - uses: actions/upload-artifact@v7
         with:
-          name: alsa-xiaomi-sheng-deb
-          path: alsa-xiaomi-sheng.deb
+          name: alsa-xiaomi-sheng-pkg
+          path: pkgs/alsa-xiaomi-sheng-*.pkg.tar.*
           retention-days: 3
           if-no-files-found: error
 
+  # ---------------------------------------------------------------------------
+  # 9) firmware-xiaomi-sheng（先由 stage-firmware.sh 把固件仓库打成 tar.zst，
+  #    再离线 makepkg；支持自定义 firmware_repo / firmware_branch 输入）
+  # ---------------------------------------------------------------------------
   package-firmware:
     name: Package firmware-xiaomi-sheng
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
-      - name: Install Build Tools
+        with:
+          repository: ${{ inputs.source_repo }}
+      - name: Install Host Tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq dpkg-dev git
-      - name: Package
+          sudo apt-get install -y -qq curl git zstd xz-utils
+      - name: Stage Firmware Payload
         env:
           FIRMWARE_REPO: ${{ inputs.firmware_repo }}
           FIRMWARE_BRANCH: ${{ inputs.firmware_branch }}
         run: |
-          chmod +x scripts/packages/build-firmware.sh
-          ./scripts/packages/build-firmware.sh
+          chmod +x scripts/stage-firmware.sh
+          bash scripts/stage-firmware.sh "$FIRMWARE_REPO" "$FIRMWARE_BRANCH" \
+            packages/firmware-xiaomi-sheng
+      - name: Restore ALARM Build Chroot
+        id: alarmcache
+        uses: actions/cache@v6
+        with:
+          path: .chroot-cache/chroot.tar.zst
+          key: chroot-v3-alarm-${{ runner.arch }}-${{ hashFiles('scripts/host/20-alarm-chroot.sh', 'scripts/common/distro-env.sh', 'scripts/host/alarm-lib.sh') }}
+      - name: Prepare ALARM Chroot
+        env:
+          ALARM_CHROOT_TAR: .chroot-cache/chroot.tar.zst
+        run: |
+          chmod +x scripts/host/20-alarm-chroot.sh
+          sudo env ALARM_CHROOT_TAR="$ALARM_CHROOT_TAR" bash scripts/host/20-alarm-chroot.sh
+      - name: Package (makepkg)
+        run: |
+          chmod +x scripts/host/21-build-pkg.sh
+          sudo env bash scripts/host/21-build-pkg.sh firmware-xiaomi-sheng
+      - name: Save ALARM Build Chroot
+        if: steps.alarmcache.outputs.cache-hit != 'true'
+        run: sudo env ALARM_CHROOT_PACK=.chroot-cache/chroot.tar.zst bash scripts/host/20-alarm-chroot.sh
       - uses: actions/upload-artifact@v7
         with:
-          name: firmware-xiaomi-sheng-deb
-          path: firmware-xiaomi-sheng.deb
+          name: firmware-xiaomi-sheng-pkg
+          path: pkgs/firmware-xiaomi-sheng-*.pkg.tar.*
           retention-days: 3
           if-no-files-found: error
 
+  # ---------------------------------------------------------------------------
+  # 10) 6 个 xiaomi-* 设备功能包：下载上游 release 的 arm64 deb，
+  #     再由 scripts/host/22-repack-deb.sh 交给各自的 PKGBUILD 重打包
+  # ---------------------------------------------------------------------------
   fetch-xiaomi-debs:
-    name: Fetch xiaomi-* packages
+    name: Fetch & Repack xiaomi-* packages
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
-      - name: Fetch
+        with:
+          repository: ${{ inputs.source_repo }}
+      - name: Install Host Tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq curl git gh zstd xz-utils
+      - name: Fetch xiaomi-* debs
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           chmod +x scripts/packages/fetch-xiaomi-debs.sh
           ./scripts/packages/fetch-xiaomi-debs.sh
+      - name: Restore ALARM Build Chroot
+        id: alarmcache
+        uses: actions/cache@v6
+        with:
+          path: .chroot-cache/chroot.tar.zst
+          key: chroot-v3-alarm-${{ runner.arch }}-${{ hashFiles('scripts/host/20-alarm-chroot.sh', 'scripts/common/distro-env.sh', 'scripts/host/alarm-lib.sh') }}
+      - name: Prepare ALARM Chroot
+        env:
+          ALARM_CHROOT_TAR: .chroot-cache/chroot.tar.zst
+        run: |
+          chmod +x scripts/host/20-alarm-chroot.sh
+          sudo env ALARM_CHROOT_TAR="$ALARM_CHROOT_TAR" bash scripts/host/20-alarm-chroot.sh
+      - name: Repack to pacman packages
+        run: |
+          chmod +x scripts/host/22-repack-deb.sh
+          # 默认 deb 目录就是 <仓库根>/deb-out；这里显式传一次，便于日志核对
+          # 22-repack-deb.sh 内部 require_root（要挂 chroot），必须 sudo
+          # MAKEPKG_FLAGS=-df：这 6 个包是纯重打包，不需要构建依赖；而它们的 depends
+          # 可能指向本仓库在其它作业里构建的包（libssc/sheng-sensors/sheng-devauth/
+          # firmware-xiaomi-sheng），不在本 chroot 的仓库里，-s 会解析失败。
+          sudo env MAKEPKG_FLAGS="-df" bash scripts/host/22-repack-deb.sh deb-out
+      - name: Save ALARM Build Chroot
+        if: steps.alarmcache.outputs.cache-hit != 'true'
+        run: sudo env ALARM_CHROOT_PACK=.chroot-cache/chroot.tar.zst bash scripts/host/20-alarm-chroot.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: xiaomi-pkgs
+          path: pkgs/xiaomi-*.pkg.tar.*
+          retention-days: 3
+          if-no-files-found: error
       - uses: actions/upload-artifact@v7
         with:
           name: xiaomi-debs
           path: deb-out/*.deb
           retention-days: 3
           if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # 12) libfprint + fprintd（指纹栈）
+  #   为什么需要：SteamOS 底包（Valve 的 deckard 仓库 + 被钉住的 extra 快照）**没有指纹栈**，
+  #   实测 xiaomi-sheng-fingerprint 装不上：
+  #       warning: cannot resolve "fprintd", a dependency of "xiaomi-sheng-fingerprint"
+  #   而它的载荷里只有**打过 FPC1553 补丁的私有 libfprint 1.94.10**
+  #   （/usr/lib/xiaomi-sheng-fingerprint/，靠 fprintd 的 drop-in 用 LD_LIBRARY_PATH 生效），
+  #   本身不含 fprintd 守护进程 —— 所以这两个都得我们自己编、随镜像分发。
+  #   版本刻意钉成 1.94.10 / 1.94.5（上游文档里实测过的组合），保证 fprintd 与
+  #   libfprint-2.so.2 的 ABI 严格对齐（补丁版也是 1.94.10）。
+  # ---------------------------------------------------------------------------
+  build-libfprint:
+    name: Build libfprint
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ inputs.source_repo }}
+      - name: Install Host Tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq curl git zstd xz-utils
+      - name: Restore ALARM Build Chroot
+        id: alarmcache
+        uses: actions/cache@v6
+        with:
+          path: .chroot-cache/chroot.tar.zst
+          key: chroot-v3-alarm-${{ runner.arch }}-${{ hashFiles('scripts/host/20-alarm-chroot.sh', 'scripts/common/distro-env.sh', 'scripts/host/alarm-lib.sh') }}
+      - name: Prepare ALARM Chroot
+        env:
+          ALARM_CHROOT_TAR: .chroot-cache/chroot.tar.zst
+        run: |
+          chmod +x scripts/host/20-alarm-chroot.sh
+          sudo env ALARM_CHROOT_TAR="$ALARM_CHROOT_TAR" bash scripts/host/20-alarm-chroot.sh
+      - name: Build (makepkg)
+        run: |
+          chmod +x scripts/host/21-build-pkg.sh
+          sudo env bash scripts/host/21-build-pkg.sh libfprint
+      - name: Save ALARM Build Chroot
+        if: steps.alarmcache.outputs.cache-hit != 'true'
+        run: sudo env ALARM_CHROOT_PACK=.chroot-cache/chroot.tar.zst bash scripts/host/20-alarm-chroot.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: libfprint-pkg
+          path: pkgs/libfprint-*.pkg.tar.*
+          retention-days: 3
+          if-no-files-found: error
+
+  # fprintd 编译期需要 libfprint 的头文件/pkg-config，所以先把刚编出来的包预装进 chroot
+  #   （与 iio-sensor-proxy 依赖 libssc 的处理方式完全一致）
+  build-fprintd:
+    name: Build fprintd
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    needs: [build-libfprint]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ inputs.source_repo }}
+      - name: Install Host Tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq curl git zstd xz-utils
+      - uses: actions/download-artifact@v8
+        with:
+          name: libfprint-pkg
+          path: deps
+      - name: Restore ALARM Build Chroot
+        id: alarmcache
+        uses: actions/cache@v6
+        with:
+          path: .chroot-cache/chroot.tar.zst
+          key: chroot-v3-alarm-${{ runner.arch }}-${{ hashFiles('scripts/host/20-alarm-chroot.sh', 'scripts/common/distro-env.sh', 'scripts/host/alarm-lib.sh') }}
+      - name: Prepare ALARM Chroot
+        env:
+          ALARM_CHROOT_TAR: .chroot-cache/chroot.tar.zst
+        run: |
+          chmod +x scripts/host/20-alarm-chroot.sh
+          sudo env ALARM_CHROOT_TAR="$ALARM_CHROOT_TAR" bash scripts/host/20-alarm-chroot.sh
+      - name: Build (makepkg, 预装 libfprint)
+        run: |
+          chmod +x scripts/host/21-build-pkg.sh
+          PRE="$(ls -1 deps/libfprint-*.pkg.tar.* | head -n1)"
+          sudo env PKG_PREINSTALL="$PRE" bash scripts/host/21-build-pkg.sh fprintd
+      - name: Save ALARM Build Chroot
+        if: steps.alarmcache.outputs.cache-hit != 'true'
+        run: sudo env ALARM_CHROOT_PACK=.chroot-cache/chroot.tar.zst bash scripts/host/20-alarm-chroot.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: fprintd-pkg
+          path: pkgs/fprintd-*.pkg.tar.*
+          retention-days: 3
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # 说明：这里原本还有一个「一次构建全部包」的汇总作业（21-build-pkg.sh --all）。
+  # 已移除，原因有两条（都不是风格问题）：
+  #   1) 它会在每次构建里把 15 个包全部重建一遍，与上面逐个作业完全重复（浪费 30+ 分钟）；
+  #   2) 它必然失败：6 个 xiaomi-* 包与 prebuilt 内核包的 PKGBUILD 都声明
+  #      source=("<pkgname>.deb")，在该作业里没有任何步骤提供这些 deb 载荷；
+  #      而 iio-sensor-proxy 需要先安装本仓库构建的 libssc（否则会链到 ALARM 官方
+  #      libssc 0.4.4），该顺序依赖只有上面的专用作业才保证。
+  # rootfs.yml 已改为按下载上面各作业的产物（kernel-*-pkg / fastrpc-pkg / ... / xiaomi-pkgs）。
+  # 需要一次性排查时，可在本地跑：sudo scripts/host/21-build-pkg.sh --all（先备好 deb 载荷）。
+  # ---------------------------------------------------------------------------
+

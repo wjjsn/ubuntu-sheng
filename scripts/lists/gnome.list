@@ -1,6 +1,9 @@
-# GNOME 桌面（Ubuntu，snap-free）
-# 刻意不使用 ubuntu-desktop / ubuntu-desktop-minimal：它们依赖 snapd 与
-# snap 版 firefox，会在镜像里引入 snap 运行时。
+# GNOME 桌面（Arch Linux ARM aarch64）
+# 与 ubuntu-sheng 的 gnome.list 一一对应，包名换成 Arch 的：
+#   gnome-terminal（Arch 同名）、gnome-control-center（同名）、nautilus（同名）、
+#   gdm（Arch 用 gdm，不是 Ubuntu 的 gdm3）、gnome-session（同名）
+# Arch 有 gnome 组（group），但组内容会随版本变化，这里显式列关键包更可控。
+# 音频相关的 pipewire* / wireplumber 已由 base.list 安装，不重复列。
 gnome-shell
 gnome-session
 gnome-terminal
@@ -9,5 +12,14 @@ gnome-keyring
 nautilus
 gnome-tweaks
 xdg-desktop-portal-gnome
-gdm3
-pipewire-alsa
+gdm
+gdm-libs
+# 桌面基础件（对应 Ubuntu 版的隐含依赖）
+gnome-settings-daemon
+gnome-disk-utility
+gnome-system-monitor
+# 字体与图标（避免首次登录出现方块字；noto-fonts-cjk 提供中日韩字形）
+noto-fonts
+noto-fonts-cjk
+ttf-dejavu
+hicolor-icon-theme

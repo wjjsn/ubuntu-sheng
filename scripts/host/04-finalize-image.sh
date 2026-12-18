@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # 04-finalize-image.sh —— 卸载镜像 → 校验 → 收缩 → 固定 UUID
 #
+# 与 ubuntu-sheng 相同（本步骤与发行版无关，文件系统同样是 ext4）。
 # 相对上游补齐：上游只 umount + tune2fs -U，产物永远是 10 GiB 稀疏文件
 # （上传压缩率低、刷写慢）。这里增加 e2fsck + resize2fs -M 收缩，
 # 首启再由 fstab 的 x-systemd.growfs 扩到分区实际大小。

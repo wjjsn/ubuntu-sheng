@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # 03-umount-chroot.sh —— 逆序卸载虚拟文件系统（即使前序步骤失败也要执行）
 #
+# 与 ubuntu-sheng 相同（本步骤与发行版无关）。
+#
 # 用法: sudo scripts/host/03-umount-chroot.sh [挂载点]
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

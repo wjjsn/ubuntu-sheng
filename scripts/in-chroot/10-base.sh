@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
-# 10-base.sh —— 在 chroot 内安装基础系统包（Ubuntu）
+# 10-base.sh —— 在 chroot 内安装基础系统包（Arch Linux ARM）
 #
-# 对应上游 debian-sheng “Install Base Packages” 步骤。
-# 在 chroot 内执行：
+# 对应 ubuntu-sheng 的 10-base.sh（那边是 apt 源 + base.list）。
+# 与 Debian/Ubuntu 的差异：
+#   * Arch 的「基础系统」已由 ALARM tarball 提供（systemd / pacman / glibc / bash），
+#     这里只需要 -Syu 对齐一次数据库 + 安装 base.list 里补充的工具
+#   * 没有 policy-rc.d 之类的 postinst 垫片（见 lib-pac.sh 顶部说明）
+#
+# 在 chroot 内执行:
 #   chroot "$MOUNT" /root/sheng-build/in-chroot/10-base.sh
 set -euo pipefail
 
@@ -10,38 +15,12 @@ BUILD_DIR="${BUILD_DIR:-/root/sheng-build}"
 # shellcheck source=/dev/null
 source "$BUILD_DIR/common/distro-env.sh"
 # shellcheck source=/dev/null
-source "$BUILD_DIR/in-chroot/lib-apt.sh"
+source "$BUILD_DIR/in-chroot/lib-pac.sh"
 
-prepare_apt
+log "刷新包数据库并全量更新（Arch 是滚动发行版，必须先 -Syu 再装包）"
+pacman -Syu --noconfirm --needed --color never
 
-log "安装基础包（$DISTRO_SERIES / $DISTRO_SUITE）"
-apt_update
-
-# snap 禁用必须在任何安装前生效，并且要**当场断言**：一旦 pin 没生效，
-# snapd 会经 Recommends 链被拉进来，直到最后一步 90-verify.sh 才失败 —— 白烧一小时构建。
-# 断言方式：用 `apt-get install -s`（模拟，不下载）判断 apt 是否认为 snapd 可安装。
-#   ⚠️ 不要用解析 apt-cache policy 文本的方式：实跑发现 pin 生效时的表现是
-#      `Candidate: (none)`，输出里并没有字面 "Pin-Priority:" 字样（前两次误判都源于此）。
-if apt-get install -s -y snapd >/dev/null 2>&1; then
-  warn "nosnap.pref 似乎未生效，以下是 apt-cache policy snapd 的原始输出："
-  apt-cache policy snapd 2>&1 | sed 's/^/    /' || true
-  die "nosnap.pref 未生效：apt 模拟安装 snapd 成功（pin 写法见 15-nosnap.sh 的注释）"
-fi
-apt-mark hold snapd 2>/dev/null || warn "apt-mark hold snapd 失败（pin 仍然有效，不致命）"
-log "已确认 apt 无法安装 snapd（nosnap pin 生效），并尝试 hold"
-
-apt_install_list "$BUILD_DIR/lists/base.list"
-
-# 上游显式预装的运行期库（best-effort，带 t64 兜底），见 lists/runtime-libs.list 的说明
-apt_install_list_best_effort "$BUILD_DIR/lists/runtime-libs.list"
-
-# wireless-regdb 的 alternatives（与上游 “Use Upstream Regulatory Database” 步骤一致）
-if [[ -x /usr/bin/update-alternatives && -e /lib/firmware/regulatory.db-upstream ]]; then
-  update-alternatives --set regulatory.db /lib/firmware/regulatory.db-upstream \
-    || warn "设置 regulatory.db alternatives 失败"
-  log "已切换到 upstream 无线管制数据库"
-else
-  log "跳过 regulatory.db alternatives（该版本未提供）"
-fi
+log "安装基础包（scripts/lists/base.list）"
+pac_install_list "$BUILD_DIR/lists/base.list"
 
 log "基础包安装完成"

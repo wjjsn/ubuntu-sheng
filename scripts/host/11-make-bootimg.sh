@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # 11-make-bootimg.sh —— custom_build 时用本地 mkbootimg 生成 boot.img
 #
-# 与上游一致：Image.gz 与 sm8550-xiaomi-sheng.dtb 已拼接为 Image.gz-dtb_sheng，
+# 与 ubuntu-sheng 的 11-make-bootimg.sh 完全一致（与发行版无关）：
+# Image.gz 与 sm8550-xiaomi-sheng.dtb 已拼接为 Image.gz-dtb_sheng，
 # cmdline 为 root=PARTLABEL=<分区>，quiet boot 时追加 quiet splash 等参数。
 #
 # 环境变量：

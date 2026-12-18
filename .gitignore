@@ -2,6 +2,15 @@
 *.deb
 *.img
 *.pkg.tar.zst
+*.pkg.tar.xz
+
+# makepkg 目录（PKGBUILD 同级会生成 src/ 与 pkg/）
+src/
+pkg/
+packages/**/src/
+packages/**/pkg/
+packages/**/*.deb
+packages/**/sheng-firmware.tar.zst
 
 # 中间目录
 build/
@@ -10,6 +19,9 @@ deb-out/
 pkgs/
 out/
 stage/
+
+# 构建 chroot 快照缓存（actions/cache 用的工作区相对路径，见 _packages.yml）
+.chroot-cache/
 
 # 临时文件
 *.log

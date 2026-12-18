@@ -1,12 +1,19 @@
 #!/usr/bin/env bash
 # 从 ianchb 的 6 个设备功能包仓库下载最新 release 的 deb
 #
+# 与 ubuntu-sheng 的 scripts/packages/fetch-xiaomi-debs.sh 完全一致（与发行版无关）：
+# 上游 release 资产只有 arm64 的 .deb，Arch 侧随后由 scripts/host/22-repack-deb.sh
+# 交给各自的 PKGBUILD 原生化重打包为 pacman 包。
+#
 # 对应上游 debian-sheng 中 6 组「gh release list → gh release download → upload artifact」步骤：
 #   xiaomi-mipps-auth / xiaomi-charger-mode / xiaomi-sheng-thp /
 #   xiaomi-pen-status / xiaomi-sheng-fingerprint / xiaomi-sheng-keyboard-helper
 #
 # 需要环境变量（GitHub Actions 中自动注入）：
 #   GH_TOKEN
+#
+# 产出: deb-out/*.deb（文件名保持上游资产原名，22-repack-deb.sh 会按 PKGBUILD 的
+#       source=() 归一化成 <pkgname>.deb）
 #
 # 用法: scripts/packages/fetch-xiaomi-debs.sh
 set -euo pipefail

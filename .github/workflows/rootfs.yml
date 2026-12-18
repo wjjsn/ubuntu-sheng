@@ -1,35 +1,34 @@
-name: Build RootFS (Ubuntu)
+name: Build RootFS (Arch Linux ARM)
 
-# 为小米平板 6S Pro (sheng, SM8550) 构建 Ubuntu rootfs.img + boot.img
+# 为小米平板 6S Pro (sheng, SM8550) 构建 Arch Linux ARM (aarch64) 的 rootfs.img + boot.img
 #
-# 结构说明（与上游 ianchb/debian-sheng 的差异）：
+# 结构与 ubuntu-sheng 的关系：
 #   * 设备功能包的构建抽到可复用工作流 .github/workflows/_packages.yml，
-#     本文件只负责"组装 rootfs"，避免上游那种每个 workflow 复制一份 600 行作业
+#     本文件只负责「组装 rootfs」
 #   * 具体构建步骤全部放在 scripts/ 下的脚本里（宿主 scripts/host、镜像内 scripts/in-chroot），
 #     YAML 仅做编排与参数传递
 #   * 上游的 rootfs-lite.yml（测试用、不上传）在这里合并为一个输入项 upload_artifacts
-#   * Ubuntu 侧硬性要求：完全禁用 snap（见 scripts/in-chroot/15-nosnap.sh 与 90-verify.sh）
+#   * Arch 侧全部设备包都是本仓库用 makepkg 构建的原生 pacman 包
+#     （见 packages/ 与 scripts/host/21-build-pkg.sh）
+#
+# 与 ubuntu-sheng 的 rootfs.yml 的差异：
+#   * runner 是原生 arm64（ubuntu-24.04-arm），chroot 进 aarch64 的 Arch 是原生的，
+#     不需要 qemu-user-static / binfmt_misc
+#   * 没有 ubuntu_series 输入（Arch 是滚动发行版，pacman -Syu 取最新）
+#   * 底包固定为 Arch Linux ARM（alarm）滚动仓库，没有第二套底包可选
+#   * browser 默认 firefox（Arch 官方仓库的 firefox 是普通包，没有 snap 过渡包问题）
+#   * 没有 snap 相关步骤（Arch 默认无 snap，因此没有 15-nosnap.sh）
 on:
   workflow_dispatch:
     inputs:
-      ubuntu_series:
-        description: 'Ubuntu 版本'
-        required: true
-        type: choice
-        default: '26.04 (resolute)'
-        options:
-          - '26.04 (resolute)'
-          - '26.10 (stonking)'
-          - '25.10 (questing)'
       desktop:
-        description: '桌面环境（server 为无图形界面；Lomiri = 原 Ubuntu Touch 的 Unity8，为触屏平板设计）'
+        description: '桌面环境（server 为无图形界面）'
         required: true
         type: choice
         default: 'KDE Plasma'
         options:
           - 'KDE Plasma'
           - 'GNOME'
-          - 'Lomiri'
           - 'server'
       plasma_mobile:
         description: '使用 plasma-mobile 替代 plasma-desktop（仅 KDE Plasma 生效）'
@@ -37,15 +36,15 @@ on:
         type: boolean
         default: false
       browser:
-        description: '浏览器（Ubuntu 主归档的 firefox 是 snap 过渡包，选择 firefox 将从 Mozilla 官方 apt 源安装 deb 版）'
+        description: '浏览器（Arch 官方仓库的 firefox 是普通 pacman 包）'
         required: false
         type: choice
-        default: 'none'
+        default: 'firefox'
         options:
           - 'none'
           - 'firefox'
       autologin:
-        description: '自动登录（Lomiri 经 greetd 恒为自动登录，本项对它无效）'
+        description: '自动登录'
         required: false
         type: boolean
         default: true
@@ -160,18 +159,22 @@ permissions:
 
 jobs:
   packages:
-    name: Build Device Packages
+    name: Build Device Packages (pacman)
     uses: ./.github/workflows/_packages.yml
     with:
       kernel_source: ${{ inputs.kernel_source }}
       kernel_repo: ${{ inputs.kernel_repo }}
       kernel_branch: ${{ inputs.kernel_branch }}
       kernel_config: ${{ inputs.kernel_config }}
+      # 预编译内核必须与 boot.img 同一个 release tag，否则 rootfs 模块版本与内核
+      # vermagic 错配 → 黑屏
+      kernel_release: ${{ inputs.kernel_release }}
       firmware_repo: ${{ inputs.firmware_repo }}
       firmware_branch: ${{ inputs.firmware_branch }}
+      source_repo: ${{ github.repository }}
 
   build-rootfs:
-    name: Assemble Ubuntu RootFS
+    name: Assemble Arch Linux ARM RootFS
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 360
     needs: [packages]
@@ -185,6 +188,11 @@ jobs:
         env:
           IN_PASSWORD: ${{ inputs.password }}
           SECRET_PASSWORD: ${{ secrets.ROOTFS_PASSWORD }}
+          IN_BOOT_MODE: ${{ inputs.boot_mode }}
+          IN_KERNEL_SOURCE: ${{ inputs.kernel_source }}
+          IN_CUSTOM_PARTITION: ${{ inputs.custom_partition }}
+          IN_USERNAME: ${{ inputs.username }}
+          IN_HOSTNAME: ${{ inputs.hostname }}
         run: |
           # 密码优先级：password 输入项 > ROOTFS_PASSWORD secret > 默认 password。
           # 输入项不是 secret（会明文显示在本次运行的输入摘要里），因此立刻 add-mask，
@@ -204,39 +212,30 @@ jobs:
             *$'\n'*) echo "::error::密码不能包含换行"; exit 1 ;;
           esac
           echo "ROOTFS_PASSWORD=$PASSWORD" >> "$GITHUB_ENV"
-          if [ "${{ inputs.boot_mode }}" = "custom" ]; then
-            if [ "${{ inputs.kernel_source }}" != "custom_build" ]; then
+          if [ "$IN_BOOT_MODE" = "custom" ]; then
+            if [ "$IN_KERNEL_SOURCE" != "custom_build" ]; then
               echo "::error::boot_mode=custom 必须搭配 kernel_source=custom_build"
               exit 1
             fi
-            if [ -z "${{ inputs.custom_partition }}" ]; then
+            if [ -z "$IN_CUSTOM_PARTITION" ]; then
               echo "::error::boot_mode=custom 时必须填写 custom_partition"
               exit 1
             fi
+            case "$IN_CUSTOM_PARTITION" in
+              *[!a-zA-Z0-9_-]*) echo "::error::custom_partition 只允许字母数字与 _ -（PARTLABEL 名）"; exit 1 ;;
+            esac
           fi
-
-          # 自由文本输入会被写进镜像内的 /root/build.env 并参与 shell 片段拼接，
-          # 这里做白名单校验（与 archlinux-sheng 的校验保持一致）
-          case "${{ inputs.custom_partition }}" in
-            "") : ;;
-            *[!a-zA-Z0-9_-]*) echo "::error::custom_partition 只允许字母数字与 _ -（PARTLABEL 名）"; exit 1 ;;
-          esac
-          case "${{ inputs.username }}" in
+          # 简单校验用户名/主机名，避免把奇怪的字符写进 build.env
+          case "$IN_USERNAME" in
             ""|*[!a-zA-Z0-9_.-]*) echo "::error::username 只允许字母数字与 _ . -"; exit 1 ;;
           esac
-          case "${{ inputs.hostname }}" in
+          case "$IN_HOSTNAME" in
             ""|*[!a-zA-Z0-9.-]*) echo "::error::hostname 只允许字母数字与 . -"; exit 1 ;;
-          esac
-          case "${{ inputs.rootfs_size }}" in
-            ""|*[!0-9GgMmKk]*) echo "::error::rootfs_size 只允许形如 10G / 8192M 的取值"; exit 1 ;;
           esac
 
       - name: Parse Arguments
         id: parse
         run: |
-          SERIES="${{ inputs.ubuntu_series }}"
-          SERIES="${SERIES%% *}"
-
           QUIET="false"
           if [ "${{ inputs.quiet_boot }}" = "true" ] && [ "${{ inputs.desktop }}" != "server" ]; then
             QUIET="true"
@@ -264,19 +263,19 @@ jobs:
           SLUG="$(printf '%s' "${{ inputs.desktop }}" | tr ' ' '-')"
 
           {
-            echo "series=${SERIES}"
             echo "label=${LABEL}"
             echo "quiet_boot_enabled=${QUIET}"
             echo "boot_img_pattern=${PATTERN}"
             echo "desktop_slug=${SLUG}"
           } >> "$GITHUB_OUTPUT"
 
-          echo "Ubuntu $SERIES / ${{ inputs.desktop }} / 分区 $LABEL / quiet=$QUIET"
+          echo "Arch Linux ARM (aarch64) / ${{ inputs.desktop }} / 分区 $LABEL / quiet=$QUIET"
 
       - name: Install Host Tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq mmdebstrap curl git e2fsprogs
+          sudo apt-get install -y -qq curl git gh e2fsprogs xz-utils zstd \
+            libarchive-tools rsync gzip
 
       - name: "[Prebuilt] Download Kernel & boot.img"
         if: inputs.kernel_source != 'custom_build'
@@ -287,13 +286,6 @@ jobs:
         run: |
           chmod +x scripts/host/10-fetch-kernel.sh
           ./scripts/host/10-fetch-kernel.sh
-
-      - name: "[Custom] Download Kernel Package"
-        if: inputs.kernel_source == 'custom_build'
-        uses: actions/download-artifact@v8
-        with:
-          name: kernel-custom-deb
-          path: debs
 
       - name: "[Custom] Download Kernel Image"
         if: inputs.kernel_source == 'custom_build'
@@ -310,48 +302,81 @@ jobs:
           chmod +x scripts/host/11-make-bootimg.sh
           ./scripts/host/11-make-bootimg.sh Image.gz-dtb_sheng
 
+      # ---------------------------------------------------------------------
+      # 给 boot.img 的 cmdline 补 rootwait（关键，实机验证过）：
+      #   root=PARTLABEL=… 的解析要等块设备枚举 + 分区表扫描完成；没有 rootwait 时内核
+      #   找不到设备就直接 panic，而显示器尚未初始化 → 屏幕全黑、一个字都没有。
+      #   这是时序竞态，同一份镜像有时能起有时全黑。上游 release 的 boot.img 不带它，
+      #   所以两条路径（prebuilt / custom）出来的 boot.img 都要补。
+      # ---------------------------------------------------------------------
+      - name: Add rootwait to boot.img
+        run: |
+          chmod +x scripts/host/05-patch-bootimg-cmdline.sh
+          bash scripts/host/05-patch-bootimg-cmdline.sh boot.img rootwait
+
+      # ---------------------------------------------------------------------
+      # 收集 _packages.yml 产出的全部 pacman 包到 pkgs/
+      # ---------------------------------------------------------------------
+      - name: Collect kernel (prebuilt)
+        if: inputs.kernel_source != 'custom_build'
+        uses: actions/download-artifact@v8
+        with: { name: kernel-prebuilt-pkg, path: pkgs }
+      - name: Collect kernel (custom)
+        if: inputs.kernel_source == 'custom_build'
+        uses: actions/download-artifact@v8
+        with: { name: kernel-custom-pkg, path: pkgs }
       - name: Collect fastrpc
         uses: actions/download-artifact@v8
-        with: { name: fastrpc-deb, path: debs }
+        with: { name: fastrpc-pkg, path: pkgs }
       - name: Collect libssc
         uses: actions/download-artifact@v8
-        with: { name: libssc-deb, path: debs }
+        with: { name: libssc-pkg, path: pkgs }
       - name: Collect iio-sensor-proxy
         uses: actions/download-artifact@v8
-        with: { name: iio-sensor-proxy-deb, path: debs }
+        with: { name: iio-sensor-proxy-pkg, path: pkgs }
       - name: Collect sheng-sensors
         uses: actions/download-artifact@v8
-        with: { name: sheng-sensors-deb, path: debs }
+        with: { name: sheng-sensors-pkg, path: pkgs }
       - name: Collect sheng-devauth
         uses: actions/download-artifact@v8
-        with: { name: sheng-devauth-deb, path: debs }
+        with: { name: sheng-devauth-pkg, path: pkgs }
       - name: Collect alsa-xiaomi-sheng
         uses: actions/download-artifact@v8
-        with: { name: alsa-xiaomi-sheng-deb, path: debs }
+        with: { name: alsa-xiaomi-sheng-pkg, path: pkgs }
       - name: Collect firmware-xiaomi-sheng
         uses: actions/download-artifact@v8
-        with: { name: firmware-xiaomi-sheng-deb, path: debs }
+        with: { name: firmware-xiaomi-sheng-pkg, path: pkgs }
       - name: Collect xiaomi-* packages
         uses: actions/download-artifact@v8
-        with: { name: xiaomi-debs, path: debs }
+        with: { name: xiaomi-pkgs, path: pkgs }
+      # 指纹栈：xiaomi-sheng-fingerprint 依赖发行版 fprintd，需要与本仓库补丁过的
+      #   私有 libfprint 严格对齐，所以 libfprint + fprintd 由本仓库自己编
+      #   （见 _packages.yml 的 build-libfprint / build-fprintd）
+      - name: Collect libfprint
+        uses: actions/download-artifact@v8
+        with: { name: libfprint-pkg, path: pkgs }
+      - name: Collect fprintd
+        uses: actions/download-artifact@v8
+        with: { name: fprintd-pkg, path: pkgs }
 
       - name: Verify Collected Packages
         run: |
-          count="$(find debs -maxdepth 1 -name '*.deb' | wc -l)"
-          echo "共收集到 ${count} 个 deb："
-          ls -lh debs/ | sed 's/^/    /'
+          count="$(find pkgs -maxdepth 1 -name '*.pkg.tar.*' | wc -l)"
+          echo "共收集到 ${count} 个 pacman 包："
+          ls -lh pkgs/ | sed 's/^/    /'
 
-          # 逐个断言必需包（不能用"总数 >= N"这种松阈值：丢一个 artifact 也照样通过）
+          # 逐个断言必需包（"总数 >= N" 这种松阈值挡不住"少了一个 artifact"）
           missing=0
-          for p in linux-xiaomi-sheng fastrpc libssc iio-sensor-proxy sheng-sensors \
-                   sheng-devauth alsa-xiaomi-sheng firmware-xiaomi-sheng; do
-            if ! compgen -G "debs/${p}*.deb" >/dev/null; then
+          for p in linux-xiaomi-sheng fastrpc libssc iio-sensor-proxy-sheng sheng-sensors \
+                   sheng-devauth alsa-xiaomi-sheng firmware-xiaomi-sheng \
+                   libfprint fprintd; do
+            if ! compgen -G "pkgs/${p}-*.pkg.tar.*" >/dev/null; then
               echo "::error::缺少必需的设备包: ${p}"
               missing=1
             fi
           done
 
-          xiaomi="$(find debs -maxdepth 1 -name 'xiaomi-*.deb' | wc -l)"
+          xiaomi="$(find pkgs -maxdepth 1 -name 'xiaomi-*.pkg.tar.*' | wc -l)"
           echo "xiaomi-* 包: ${xiaomi} 个"
           if [ "$xiaomi" -lt 6 ]; then
             echo "::warning::xiaomi-* 包少于 6 个（${xiaomi}）：快充/充电模式/触控/手写笔/指纹/键盘 中会有功能缺失"
@@ -370,23 +395,23 @@ jobs:
           chmod +x scripts/host/00-prepare-image.sh
           sudo bash scripts/host/00-prepare-image.sh rootfs.img "${{ inputs.rootfs_size }}" "$ROOTFS_MOUNT"
 
-      - name: Bootstrap Ubuntu Base
+      - name: Bootstrap Arch Linux ARM Base
+        env:
+          ALARM_TARBALL_URL: http://os.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz
+          ALARM_MIRROR: http://mirror.archlinuxarm.org
         run: |
-          chmod +x scripts/host/01-bootstrap.sh
-          sudo env DISTRO_SERIES="${{ steps.parse.outputs.series }}" \
-            bash scripts/host/01-bootstrap.sh "$ROOTFS_MOUNT"
+          chmod +x scripts/host/01-bootstrap-arch.sh
+          sudo env ALARM_TARBALL_URL="$ALARM_TARBALL_URL" ALARM_MIRROR="$ALARM_MIRROR" \
+            bash scripts/host/01-bootstrap-arch.sh "$ROOTFS_MOUNT"
 
       - name: Mount Chroot Environment
         run: |
           chmod +x scripts/host/02-mount-chroot.sh
-          sudo bash scripts/host/02-mount-chroot.sh "$ROOTFS_MOUNT"
+          sudo bash scripts/host/02-mount-chroot.sh "$ROOTFS_MOUNT" boot.img
 
       - name: Write Build Environment
-        env:
-          DISTRO_SERIES: ${{ steps.parse.outputs.series }}
         run: |
           sudo tee "$ROOTFS_MOUNT/root/build.env" >/dev/null <<EOF
-          DISTRO_SERIES='${DISTRO_SERIES}'
           DESKTOP='${{ inputs.desktop }}'
           PLASMA_MOBILE='${{ inputs.plasma_mobile }}'
           BROWSER='${{ inputs.browser }}'
@@ -398,13 +423,11 @@ jobs:
           BOOT_MODE='${{ inputs.boot_mode }}'
           PARTITION_LABEL='${{ steps.parse.outputs.label }}'
           KERNEL_SOURCE='${{ inputs.kernel_source }}'
+          ARCH='aarch64'
           EOF
           sudo chmod 600 "$ROOTFS_MOUNT/root/build.env"
           echo "build.env 内容："
           sudo cat "$ROOTFS_MOUNT/root/build.env" | sed 's/^/    /'
-
-      - name: "[chroot] Disable snap"
-        run: sudo chroot "$ROOTFS_MOUNT" /root/sheng-build/in-chroot/15-nosnap.sh
 
       - name: "[chroot] Install Base Packages"
         run: sudo chroot "$ROOTFS_MOUNT" /root/sheng-build/in-chroot/10-base.sh
@@ -434,14 +457,22 @@ jobs:
       - name: "[chroot] Verify Image"
         run: sudo chroot "$ROOTFS_MOUNT" /root/sheng-build/in-chroot/90-verify.sh
 
+      - name: "[chroot] Clean pacman cache"
+        if: success()
+        run: |
+          # 只清理缓存，不动 /var/lib/pacman/local（已安装包数据库必须保留）；
+          # 放在 verify 之后执行，避免影响校验阶段的 pacman 查询
+          sudo chroot "$ROOTFS_MOUNT" pacman -Scc --noconfirm --color never
+          sudo rm -rf "$ROOTFS_MOUNT/var/cache/pacman/pkg/"* 2>/dev/null || true
+
       - name: Cleanup Host Files
         if: always()
         run: |
           sudo rm -f "$ROOTFS_MOUNT/etc/resolv.conf" 2>/dev/null || true
           sudo rm -f "$ROOTFS_MOUNT/root/build.pw" 2>/dev/null || true
-          # 构建脚本与 deb 载荷不该留在出厂镜像里（90-verify 已跑完，可以安全删除）
+          # 构建脚本与包载荷不该留在出厂镜像里（90-verify 已跑完，可以安全删除）
           sudo rm -rf "$ROOTFS_MOUNT/root/sheng-build" 2>/dev/null || true
-          sudo rm -rf "$ROOTFS_MOUNT/tmp/debs" 2>/dev/null || true
+          sudo rm -rf "$ROOTFS_MOUNT/tmp/pkgs" 2>/dev/null || true
 
       - name: Unmount Virtual File Systems
         if: always()
@@ -458,7 +489,7 @@ jobs:
         if: success() && inputs.upload_artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: rootfs-ubuntu-${{ steps.parse.outputs.series }}-${{ steps.parse.outputs.desktop_slug }}-${{ steps.parse.outputs.label }}
+          name: rootfs-arch-${{ steps.parse.outputs.desktop_slug }}-${{ steps.parse.outputs.label }}
           path: rootfs.img
           retention-days: 14
           compression-level: 1
@@ -468,7 +499,7 @@ jobs:
         if: success() && inputs.upload_artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: boot-ubuntu-${{ steps.parse.outputs.series }}-${{ steps.parse.outputs.desktop_slug }}-${{ steps.parse.outputs.label }}
+          name: boot-arch-${{ steps.parse.outputs.desktop_slug }}-${{ steps.parse.outputs.label }}
           path: boot.img
           retention-days: 14
           compression-level: 1
@@ -478,18 +509,18 @@ jobs:
         if: always()
         run: |
           {
-            echo "## Ubuntu RootFS 构建结果"
+            echo "## Arch Linux ARM RootFS 构建结果"
             echo ""
             echo "| 项 | 值 |"
             echo "|---|---|"
-            echo "| Ubuntu | ${{ inputs.ubuntu_series }} |"
+            echo "| 发行版 | Arch Linux ARM (aarch64, 滚动更新) |"
             echo "| 桌面环境 | ${{ inputs.desktop }}${{ inputs.plasma_mobile && ' (plasma-mobile)' || '' }} |"
             echo "| 浏览器 | ${{ inputs.browser }} |"
             echo "| 分区（PARTLABEL） | ${{ steps.parse.outputs.label }} |"
             echo "| 内核来源 | ${{ inputs.kernel_source }} |"
             echo "| quiet boot | ${{ steps.parse.outputs.quiet_boot_enabled }} |"
-            echo "| snap | 已禁用（snapd 不安装，nosnap.pref 已写入，构建末尾硬校验） |"
+            echo "| initramfs | 不生成（CONFIG_EXT4_FS=y，可直接挂载 ext4 根分区启动） |"
             echo "| rootfs.img | $(du -h rootfs.img 2>/dev/null | cut -f1 || echo 'N/A') |"
             echo "| boot.img | $(du -h boot.img 2>/dev/null | cut -f1 || echo 'N/A') |"
-            echo "| 设备包数量 | $(find debs -maxdepth 1 -name '*.deb' 2>/dev/null | wc -l) |"
+            echo "| 本地 pacman 包数量 | $(find pkgs -maxdepth 1 -name '*.pkg.tar.*' 2>/dev/null | wc -l) |"
           } >> "$GITHUB_STEP_SUMMARY"

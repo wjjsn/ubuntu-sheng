@@ -1,10 +1,10 @@
 name: Validate
 
 # 本地（Windows）无法执行 bash/tar/python，因此把静态检查放到 CI：
-#   * 所有 shell 脚本与 PKGBUILD 的 bash 语法检查（bash -n）
+#   * 所有 shell 脚本与 PKGBUILD 的 bash 语法检查（bash -n）—— PKGBUILD 本身就是 bash 脚本
 #   * shellcheck（warning 级）
-#   * workflow YAML 可解析性 + 输入项/工件名基本约束
-#   * 关键文件存在性（mkbootimg / sm8550.config / 包列表 / 设备包目录树）
+#   * workflow YAML 可解析性
+#   * Arch 包目录结构检查（每个包必须有 PKGBUILD，payload 型必须有 payload/）
 on:
   push:
   pull_request:
@@ -35,16 +35,39 @@ jobs:
           done
           exit $fail
 
-      - name: mkbootimg / kernel config check
+      - name: Bash syntax check (PKGBUILDs)
         run: |
-          # mkbootimg 是 AOSP 的 Python 脚本，这里只做可执行位与 shebang 检查
-          head -n1 mkbootimg | grep -q '^#!' || { echo "::error::mkbootimg 缺少 shebang"; exit 1; }
-          test -f sm8550.config || { echo "::error::缺少 sm8550.config"; exit 1; }
-          echo "mkbootimg / sm8550.config 就位"
+          fail=0
+          mapfile -t pkgs < <(git ls-files 'packages/**/PKGBUILD')
+          echo "检查 ${#pkgs[@]} 个 PKGBUILD"
+          for f in "${pkgs[@]}"; do
+            if ! bash -n "$f"; then
+              echo "::error file=$f::PKGBUILD 语法错误"
+              fail=1
+            fi
+          done
+          exit $fail
+
+      - name: PKGBUILD metadata check
+        run: |
+          fail=0
+          for f in $(git ls-files 'packages/**/PKGBUILD'); do
+            for field in pkgname pkgver pkgrel pkgdesc arch; do
+              if ! grep -qE "^${field}=" "$f"; then
+                echo "::error file=$f::缺少 ${field}="
+                fail=1
+              fi
+            done
+            if ! grep -qE "^arch=\('aarch64'\)" "$f"; then
+              echo "::error file=$f::arch 必须是 ('aarch64')"
+              fail=1
+            fi
+          done
+          exit $fail
 
       - name: shellcheck
         run: |
-          mapfile -t files < <(git ls-files '*.sh')
+          mapfile -t files < <(git ls-files '*.sh' 'packages/**/PKGBUILD')
           shellcheck --severity=warning --exclude=SC1090,SC1091 "${files[@]}" || {
             echo "::warning::shellcheck 报告了问题（不阻断构建，请人工确认）"
           }
@@ -66,12 +89,25 @@ jobs:
           sys.exit(bad)
           PY
 
-      - name: Package lists & device trees
+      - name: Device package trees
         run: |
-          for f in scripts/lists/base.list scripts/lists/gnome.list scripts/lists/kde.list; do
-            test -s "$f" || { echo "::error::包列表为空: $f"; exit 1; }
+          fail=0
+          for d in alsa-xiaomi-sheng sheng-sensors sheng-devauth firmware-xiaomi-sheng; do
+            if [ -d "packages/$d/payload" ]; then
+              echo "  [ OK ] packages/$d/payload"
+            elif [ -f "packages/$d/PKGBUILD" ]; then
+              echo "  [ OK ] packages/$d/PKGBUILD（源码或 deb 型）"
+            else
+              echo "::error::packages/$d 既无 payload 也无 PKGBUILD"
+              fail=1
+            fi
           done
-          test -d alsa-xiaomi-sheng/usr/share/alsa/ucm2/Xiaomi/sheng || { echo "::error::缺少 ASoC UCM2 配置"; exit 1; }
-          test -d firmware-xiaomi-sheng/DEBIAN || { echo "::error::缺少 firmware 包骨架"; exit 1; }
-          test -d sheng-devauth/usr/lib/systemd/system || { echo "::error::缺少 sheng-devauth unit"; exit 1; }
-          echo "包列表与设备包目录树检查通过"
+          test -f packages/_shared/deb2pkg.sh || { echo "::error::缺少 packages/_shared/deb2pkg.sh"; exit 1; }
+          test -d packages/linux-xiaomi-sheng/prebuilt || { echo "::error::缺少 prebuilt 内核 PKGBUILD"; exit 1; }
+          test -d packages/linux-xiaomi-sheng/custom || { echo "::error::缺少 custom 内核 PKGBUILD"; exit 1; }
+          test -f patches/wait_for_qmi_service.patch || { echo "::error::缺少 libssc 补丁"; exit 1; }
+          test -f patches/adsprpcd-sensorspd.service || { echo "::error::缺少 adsprpcd unit"; exit 1; }
+          test -f mkbootimg || { echo "::error::缺少 mkbootimg"; exit 1; }
+          test -f sm8550.config || { echo "::error::缺少 sm8550.config"; exit 1; }
+          echo "Arch 包目录树检查通过"
+          exit $fail
